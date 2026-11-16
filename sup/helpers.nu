@@ -5,7 +5,14 @@ use ../fzf
 
 export const BAKOVER = 'su-se-bakover'
 export const FRAMOVER = 'su-se-framover'
-export const PORTS = { postgres: 5432, backend: 8080, bff: 5678, vite: 1234, wonderwall: 3000, oauth: 4321 }
+export const PDFGEN = 'su-pdfgen'
+export const PORTS = { postgres: 5432, backend: 8080, bff: 5678, vite: 1234, wonderwall: 3000, oauth: 4321, pdfgen: 8081, pdfbygger: 8082 }
+
+# PDF-oppsett for backend lokalt:
+#   stub    stub for alle maler
+#   bygger  pdf-bygger for maler med pdfByggerDev = true, stub for resten
+#   begge   pdf-bygger med su-pdfgen som vedlegg for aktiverte maler, su-pdfgen for resten
+export const PDF_MODES = [stub bygger begge]
 export const DB = { user: 'user', name: 'supstonad-db-local' }
 export const DEV = { app: 'su-se-bakover', team: 'supstonad', env: 'dev-gcp', db: 'supstonad', port: 5433 }
 
@@ -22,21 +29,25 @@ export def worktrees [repo: string]: nothing -> table {
     pr list (main-clone $repo)
 }
 
-# Velg worktree: query via fzf, ellers den du står i, ellers fzf-valg blant alle.
-export def pick-worktree [repo: string, query?: string]: nothing -> path {
-    let wts = (worktrees $repo)
+# Worktreen du står i for et repo, eller null.
+export def here-worktree [repo: string]: nothing -> any {
     # PWD kan gå via en symlenke (f.eks. mise trusted-configs), sammenlign på reell sti
     let pwd = ($env.PWD | path expand)
-    let here = if $query == null {
-        $wts
-        | where {|w| $pwd == $w.path or ($pwd | str starts-with $"($w.path)/") }
-        | sort-by -r {|w| $w.path | str length }  # dypeste treff, .claude/worktrees ligger under hovedklonen
-        | get -o 0
+    worktrees $repo
+    | where {|w| $pwd == $w.path or ($pwd | str starts-with $"($w.path)/") }
+    | sort-by -r {|w| $w.path | str length }  # dypeste treff, .claude/worktrees ligger under hovedklonen
+    | get -o 0.path
+}
+
+# Velg worktree: query via fzf, ellers den du står i, ellers fzf-valg blant alle.
+export def pick-worktree [repo: string, query?: string]: nothing -> path {
+    if $query == null {
+        let here = (here-worktree $repo)
+        if $here != null { return $here }
     }
-    if $here != null { return $here.path }
 
     print $"Velg worktree for ($repo):"
-    $wts | fzf select ($query | default '') | if $in == null {
+    worktrees $repo | fzf select ($query | default '') | if $in == null {
         error make { msg: $"Ingen worktree valgt for ($repo)" }
     } else {
         $in.path
@@ -108,22 +119,59 @@ export def stop-backend [
         wait-for 'backend stopp' 30 { (listener $PORTS.backend) == null }
         $dir
     }
+    backend-pdf-set null
     if not $keep_tab { iterm-close backend }
     $dir
 }
 
+# Feil hvis PDF-oppsettet ikke er gyldig (null betyr ikke valgt).
+export def check-pdf [pdf: any] {
+    if $pdf != null and $pdf not-in $PDF_MODES {
+        error make { msg: $"--pdf må være én av ($PDF_MODES | str join ', '), var '($pdf)'" }
+    }
+}
+
+def backend-state-file []: nothing -> path {
+    '~/.local/state/sup/backend.nuon' | path expand
+}
+
+# PDF-oppsettet backend sist ble startet med av `sup`, eller null (.env eller standardverdier).
+export def backend-pdf []: nothing -> any {
+    let f = (backend-state-file)
+    if ($f | path exists) { open $f | get -o pdf } else { null }
+}
+
+def backend-pdf-set [pdf: any] {
+    let f = (backend-state-file)
+    mkdir ($f | path dirname)
+    { pdf: $pdf } | save --force $f
+}
+
+# Container-ID for su-pdfgen (startet av run_development.sh), eller null.
+export def pdfgen-container []: nothing -> any {
+    docker ps --filter $"name=^($PDFGEN)$" --format '{{.ID}}' | str trim | if ($in | is-empty) { null } else { $in }
+}
+
 # Start backend (LocalApplicationWithTestdata via Gradle) fra en worktree i backend-fanen.
-export def start-backend [dir: path] {
-    print $"Starter backend fra ($dir) i iTerm-fanen 'sup backend'"
-    iterm-run backend $dir $"mise exec -- ./gradlew --init-script '($INIT_SCRIPT)' :web-regresjonstest:supLocal"
+# pdf: et av PDF_MODES, eller null for å la .env bestemme.
+export def start-backend [dir: path, pdf?: string] {
+    check-pdf $pdf
+    if $pdf == 'begge' and (listener $PORTS.pdfgen) == null {
+        print $"Advarsel: su-pdfgen svarer ikke på ($PORTS.pdfgen). PDF-generering feiler til den kjører \(`sup pdfgen start`\)."
+    }
+    let prop = if $pdf == null { '' } else { $" -PsupPdf=($pdf)" }
+    backend-pdf-set $pdf
+    print $"Starter backend fra ($dir) i iTerm-fanen 'sup backend' \(pdf: ($pdf | default '.env')\)"
+    iterm-run backend $dir $"mise exec -- ./gradlew --init-script '($INIT_SCRIPT)'($prop) :web-regresjonstest:supLocal"
 }
 
 # Kjør en operasjon med backend stoppet, og start den igjen i samme worktree (og fane) hvis den kjørte.
-# Backend startes igjen også når operasjonen feiler.
+# Backend startes igjen også når operasjonen feiler, med samme PDF-oppsett.
 export def with-backend-stopped [op: closure] {
+    let pdf = (backend-pdf)
     let dir = (stop-backend --keep-tab)
     let err = try { do $op | ignore; null } catch {|e| $e }
-    if $dir != null { start-backend $dir }
+    if $dir != null { start-backend $dir $pdf }
     if $err != null { error make { msg: $err.msg } }
 }
 

@@ -4,13 +4,18 @@
 # Bare én kan ha port 5432 om gangen, så `sup up` stopper de andre (volumene beholdes).
 #
 #   sup up [bakover] [framover]   docker + backend + frontend fra valgte worktrees
+#          [--pdf stub|bygger|begge]   PDF-oppsett for backend (standard bygger)
 #   sup down                      stopp alt (volumene beholdes)
 #   sup status                    hva kjører, og fra hvilken worktree
 #   sup wt [--pr]                 worktrees i begge repo
 #   sup clean [--force]           Postgres-volumer fra slettede bakover-worktrees
 #   sup doctor                    sjekk verktøy og innlogging
-#   sup backend|frontend start|stop
+#   sup backend|frontend|pdfgen start|stop
 #   sup db dump|truncate|psql|backup|restore|grant
+#
+# PDF lokalt: pdf-bygger (8082) ligger i bakover sin docker-compose og starter med Postgres.
+# su-pdfgen (8081) startes med `sup pdfgen start`, eller av `sup up --pdf begge`.
+# --pdf setter PDFBYGGER_LOCAL og PDFGEN_LOCAL på backend-prosessen og overstyrer .env.
 
 use ./helpers.nu *
 export use ./db.nu
@@ -21,19 +26,23 @@ export def up [
     framover?: string   # query for framover-worktree
     --no-app            # bare docker, ikke backend/frontend
     --no-wait           # ikke vent på at backend/frontend svarer
+    --pdf: string = 'bygger'    # PDF-oppsett: stub, bygger eller begge (begge starter også su-pdfgen)
 ] {
+    check-pdf $pdf
     let b = (pick-worktree $BAKOVER $bakover)
     let f = (pick-worktree $FRAMOVER $framover)
 
     docker-up-bakover $b
     docker-up-framover $f
+    if $pdf == 'begge' { pdfgen start }
 
     if not $no_app {
-        backend start $b
+        backend start $b --pdf $pdf
         frontend start $f
         if not $no_wait {
             print 'Venter på frontend og backend (Gradle kan bruke noen minutter, Ctrl+C avbryter ventingen)'
             wait-for 'frontend' 120 { (listener $PORTS.bff) != null }
+            if $pdf == 'begge' { wait-for 'su-pdfgen' 600 { (listener $PORTS.pdfgen) != null } }
             wait-for 'backend' 600 { (listener $PORTS.backend) != null }
             print 'Klar: http://localhost:3000'
         }
@@ -41,13 +50,14 @@ export def up [
     status
 }
 
-# Stopp backend, frontend og docker for begge repo. Volumene beholdes.
+# Stopp backend, frontend, su-pdfgen og docker for begge repo. Volumene beholdes.
 export def down [
     --keep-docker   # stopp bare backend/frontend
 ] {
     backend stop
     frontend stop
     if not $keep_docker {
+        pdfgen stop
         compose-projects $BAKOVER | where Status =~ 'running' | each {|p|
             print $"Stopper ($p.Name)"
             docker compose -p $p.Name down
@@ -65,15 +75,31 @@ export def status [] {
         docker ps --filter $"name=^($name)$" --format '{{.Label "com.docker.compose.project.working_dir"}}' | str trim
     }
     let proc_dir = {|port| listener $port | if $in == null { '' } else { cwd-of $in } }
+    let pdfbygger_dir = (
+        docker ps --filter 'label=com.docker.compose.service=pdf-bygger' --format '{{.Label "com.docker.compose.project.working_dir"}}'
+        | lines | get -o 0 | default ''
+    )
+    # su-pdfgen monterer <worktree>/data, så kilden er mappen over
+    let pdfgen_dir = (
+        pdfgen-container | if $in == null { '' } else {
+            docker inspect $in --format '{{range .Mounts}}{{.Source}}{{end}}' | str trim | path dirname
+        }
+    )
+    let backend_dir = (do $proc_dir $PORTS.backend)
+    let backend_note = if $backend_dir == '' { '' } else {
+        $"pdf: (backend-pdf | default '.env/ukjent')"
+    }
 
     [
-        [service port source];
-        [postgres $PORTS.postgres (if $db == null { '' } else { $db.project })]
-        [mock-oauth2-server $PORTS.oauth (do $docker_dir mock-oauth2-server)]
-        [wonderwall $PORTS.wonderwall (do $docker_dir wonderwall)]
-        [backend $PORTS.backend (do $proc_dir $PORTS.backend)]
-        [bff $PORTS.bff (do $proc_dir $PORTS.bff)]
-        [vite $PORTS.vite (do $proc_dir $PORTS.vite)]
+        [service port source note];
+        [postgres $PORTS.postgres (if $db == null { '' } else { $db.project }) '']
+        [pdf-bygger $PORTS.pdfbygger $pdfbygger_dir '']
+        [su-pdfgen $PORTS.pdfgen $pdfgen_dir '']
+        [mock-oauth2-server $PORTS.oauth (do $docker_dir mock-oauth2-server) '']
+        [wonderwall $PORTS.wonderwall (do $docker_dir wonderwall) '']
+        [backend $PORTS.backend $backend_dir $backend_note]
+        [bff $PORTS.bff (do $proc_dir $PORTS.bff) '']
+        [vite $PORTS.vite (do $proc_dir $PORTS.vite) '']
     ]
     | insert up {|r| $r.source != '' }
     | update source {|r| $r.source | str replace ($env.HOME | path join 'gitHub' 'navikt' '') '' }
@@ -164,7 +190,9 @@ export def doctor [] {
 # Start backend (LocalApplicationWithTestdata via Gradle) i ny iTerm-fane.
 export def "backend start" [
     worktree?: string   # path eller query for bakover-worktree
+    --pdf: string       # PDF-oppsett: stub, bygger eller begge. Uten flagget bestemmer .env.
 ] {
+    check-pdf $pdf
     let dir = if $worktree != null and ($worktree | path exists) { $worktree | path expand } else { pick-worktree $BAKOVER $worktree }
     let pid = (listener $PORTS.backend)
     if $pid != null {
@@ -176,7 +204,7 @@ export def "backend start" [
     if (compose-project $dir) != $db.project {
         print $"Advarsel: Postgres på ($PORTS.postgres) tilhører ($db.project), ikke denne worktreen."
     }
-    start-backend $dir
+    start-backend $dir $pdf
 }
 
 # Stopp backend (prosessen på port 8080, også når den er startet fra IntelliJ).
@@ -226,6 +254,42 @@ export def "frontend stop" [] {
         wait-for 'frontend stopp' 30 { (listener $PORTS.bff) == null and (listener $PORTS.vite) == null }
     }
     iterm-close frontend
+}
+
+# Start su-pdfgen (`run_development.sh`: bygger imaget og kjører på 8081) i ny iTerm-fane.
+# Uten argument: su-pdfgen-worktreen du står i, ellers hovedklonen.
+export def "pdfgen start" [
+    worktree?: string   # path eller query for su-pdfgen-worktree
+] {
+    let dir = if $worktree != null and ($worktree | path exists) {
+        $worktree | path expand
+    } else if $worktree != null {
+        pick-worktree $PDFGEN $worktree
+    } else {
+        here-worktree $PDFGEN | default (main-clone $PDFGEN)
+    }
+    if (pdfgen-container) != null {
+        print 'su-pdfgen kjører allerede (`sup status` viser fra hvilken worktree)'
+        return
+    }
+    let pid = (listener $PORTS.pdfgen)
+    if $pid != null {
+        error make { msg: $"Port ($PORTS.pdfgen) brukes allerede av (cwd-of $pid). Stopp den først." }
+    }
+    print $"Starter su-pdfgen fra ($dir) i iTerm-fanen 'sup pdfgen' \(bygger imaget først\)"
+    iterm-run pdfgen $dir './run_development.sh'
+}
+
+# Stopp su-pdfgen-containeren og lukk fanen.
+export def "pdfgen stop" [] {
+    let id = (pdfgen-container)
+    if $id == null {
+        print 'su-pdfgen kjører ikke'
+    } else {
+        print 'Stopper su-pdfgen'
+        docker stop $id | ignore
+    }
+    iterm-close pdfgen
 }
 
 # Intern: Postgres for valgt worktree; stopper andre bakover-prosjekter som vil ha samme port.
