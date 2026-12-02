@@ -212,7 +212,7 @@ export def "backend stop" [] {
     stop-backend | ignore
 }
 
-# Start frontend (`npm start`) i ny iTerm-fane. Lenker .env og kjører npm ci ved behov.
+# Start frontend (`npm start`) i ny iTerm-fane. Lenker .env og kjører `npm run install:all` ved behov.
 export def "frontend start" [
     worktree?: string   # path eller query for framover-worktree
 ] {
@@ -232,7 +232,9 @@ export def "frontend start" [
         ^ln -s $main_env $env_file
     }
 
-    let cmd = if ($dir | path join 'node_modules' | path exists) { 'mise exec -- npm start' } else { 'mise exec -- npm ci; mise exec -- npm start' }
+    # BFF-en har egne avhengigheter i server/; install:all installerer begge (se README i framover)
+    let installert = ['node_modules' 'server/node_modules'] | all {|d| $dir | path join $d | path exists }
+    let cmd = if $installert { 'mise exec -- npm start' } else { 'mise exec -- npm run install:all; mise exec -- npm start' }
     print $"Starter frontend fra ($dir) i iTerm-fanen 'sup frontend': ($cmd)"
     iterm-run frontend $dir $cmd
 }
