@@ -184,16 +184,23 @@ def --env td [
 
 ### git ###############################################################################
 
-# git - gently try to delete merged branches, excluding the checked out one
-def gbd [branch: string = main] {
+# git - delete local branches that are merged or whose remote is gone (squash-merged PRs)
+def gbd [
+    branch: string = main  # base branch to clean up against
+    --dry-run (-n)         # show what would be deleted
+] {
     git checkout $branch
-    git pull
-    git branch --merged
+    git pull --prune
+    let merged = git branch --merged $branch --format '%(refname:short)' | lines
+    git for-each-ref refs/heads --format '%(refname:short)%09%(upstream:track)%09%(worktreepath)'
     | lines
-    | where $it !~ '\*'
-    | str trim
-    | where $it != 'master' and $it != 'main'
-    | each { |it| git branch -d $it }}
+    | split column "\t" name track wt
+    | where name not-in [main master $branch] and wt == ''
+    | where {|r| $r.track == '[gone]' or $r.name in $merged }
+    | each {|r|
+        if $dry_run { print $"would delete ($r.name) ($r.track)" } else { git branch -D $r.name }
+    }
+}
 
 # git - switch branch
 def gb [
