@@ -204,22 +204,15 @@ def gbd [
 
 # git - switch branch
 def gb [
-    query: string = ''
+    query: string = ''  # fuzzy pre-filled search
 ] {
-    git branch
+    let branches = git for-each-ref refs/heads --format '%(refname:short)%09%(HEAD)%09%(worktreepath)'
     | lines
-    | enumerate
-    | where not ($it.item | str starts-with '*')
-    | match $in {
-        [] => {
-            print 'Current branch is the only one'
-            return null
-        }
-        _ => $in
-    }
-    | par-each --keep-order {|r| {item: ($r.item | str trim)}}
-    | fzf select $query
-    | if $in != null {git checkout $in.item}
+    | split column "\t" item head wt
+    | where head != '*' and wt == ''
+    | select item
+    if ($branches | is-empty) { print 'No other branch to switch to'; return }
+    $branches | fzf select $query | if $in != null { git checkout $in.item }
 }
 
 
